@@ -1,10 +1,14 @@
 import { OctreeVolume, ProjectImportError } from './octree';
-import { fnv1a32 } from './coords';
+import { fnv1a32, inDomain } from './coords';
+import { SUPPORT_RULE_TAG } from './support';
 import type {
+  Coord3,
   DomainSize,
   MaterialDef,
   ProjectDoc,
   SerialNode,
+  SerializedSupportPlan,
+  SupportPlanStatus,
 } from './types';
 
 export const FORMAT_ID = 'voxel-tunnel-project';
@@ -38,10 +42,10 @@ export function newProjectId(): string {
 export function docFromVolume(
   vol: OctreeVolume,
   materials: MaterialDef[],
-  meta: { id?: string; name: string; revision?: number; createdAt?: string },
+  meta: { id?: string; name: string; revision?: number; createdAt?: string; support?: SerializedSupportPlan | null },
 ): ProjectDoc {
   const now = new Date().toISOString();
-  return {
+  const doc: ProjectDoc = {
     format: FORMAT_ID,
     formatVersion: FORMAT_VERSION,
     id: meta.id ?? newProjectId(),
@@ -59,6 +63,103 @@ export function docFromVolume(
     createdAt: meta.createdAt ?? now,
     updatedAt: now,
   };
+  if (meta.support) doc.support = meta.support;
+  return doc;
+}
+
+const SUPPORT_STATUSES: ReadonlySet<SupportPlanStatus> = new Set([
+  'idle',
+  'generating',
+  'valid',
+  'failed',
+  'stale',
+  'confirmed',
+]);
+const SUPPORT_REASONS: ReadonlySet<string> = new Set([
+  'ok',
+  'budget-exhausted',
+  'non-removable',
+  'model-below-platform',
+  'no-domain-room',
+]);
+
+function isCoord3(v: unknown): v is Coord3 {
+  return (
+    Array.isArray(v) &&
+    v.length === 3 &&
+    v.every((c) => typeof c === 'number' && Number.isInteger(c))
+  );
+}
+
+/**
+ * Validate the optional fictional-rule support section. Old documents without
+ * the field are untouched; a present but malformed section is a hard import
+ * error (never silently dropped, so stale/confirmed state cannot be faked).
+ */
+export function validateSupportPlan(raw: unknown, size: DomainSize): SerializedSupportPlan | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const path = 'support';
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ProjectImportError('支撑方案必须是对象', path);
+  }
+  const s = raw as Record<string, unknown>;
+  if (s.ruleTag !== SUPPORT_RULE_TAG) {
+    throw new ProjectImportError(`支撑方案规则标识非法（期望 ${SUPPORT_RULE_TAG}）`, `${path}.ruleTag`);
+  }
+  if (typeof s.platformZ0 !== 'number' || !Number.isInteger(s.platformZ0)) {
+    throw new ProjectImportError('platformZ0 必须是整数', `${path}.platformZ0`);
+  }
+  if (typeof s.budget !== 'number' || !Number.isInteger(s.budget) || s.budget < 0) {
+    throw new ProjectImportError('budget 必须是非负整数', `${path}.budget`);
+  }
+  if (s.strategy !== 'direct' && s.strategy !== 'shared') {
+    throw new ProjectImportError('strategy 必须是 direct 或 shared', `${path}.strategy`);
+  }
+  if (typeof s.status !== 'string' || !SUPPORT_STATUSES.has(s.status as SupportPlanStatus)) {
+    throw new ProjectImportError(`支撑状态非法: ${String(s.status)}`, `${path}.status`);
+  }
+  if (typeof s.sourceChecksum !== 'number' || !Number.isInteger(s.sourceChecksum)) {
+    throw new ProjectImportError('sourceChecksum 必须是整数', `${path}.sourceChecksum`);
+  }
+  if (typeof s.reasonCode !== 'string' || !SUPPORT_REASONS.has(s.reasonCode)) {
+    throw new ProjectImportError(`reasonCode 非法: ${String(s.reasonCode)}`, `${path}.reasonCode`);
+  }
+  if (typeof s.reason !== 'string') {
+    throw new ProjectImportError('reason 必须是字符串', `${path}.reason`);
+  }
+  const coordLists: Array<[string, unknown]> = [
+    ['supportCells', s.supportCells],
+    ['hangingCells', s.hangingCells],
+    ['contactCells', s.contactCells],
+    ['trappedCells', s.trappedCells],
+  ];
+  for (const [name, value] of coordLists) {
+    if (!Array.isArray(value) || !value.every(isCoord3)) {
+      throw new ProjectImportError(`${name} 必须是整数三元组数组`, `${path}.${name}`);
+    }
+    for (const c of value as Coord3[]) {
+      if (!inDomain(size, c[0], c[1], c[2])) {
+        throw new ProjectImportError(`${name} 含工作域外坐标 (${c.join(', ')})`, `${path}.${name}`);
+      }
+    }
+  }
+  const cov = s.coverage;
+  if (typeof cov !== 'object' || cov === null || Array.isArray(cov)) {
+    throw new ProjectImportError('coverage 必须是对象', `${path}.coverage`);
+  }
+  const coverage = cov as Record<string, unknown>;
+  for (const k of ['levelsProcessed', 'candidatePositionsEvaluated', 'demandsResolved', 'demandsTotal', 'iterations']) {
+    if (typeof coverage[k] !== 'number' || !Number.isInteger((coverage[k] as number)) || (coverage[k] as number) < 0) {
+      throw new ProjectImportError(`coverage.${k} 必须是非负整数`, `${path}.coverage.${k}`);
+    }
+  }
+  if (!Array.isArray(coverage.partialSupport) || !coverage.partialSupport.every(isCoord3)) {
+    throw new ProjectImportError('coverage.partialSupport 必须是整数三元组数组', `${path}.coverage.partialSupport`);
+  }
+  if (typeof s.createdAt !== 'string' || typeof s.updatedAt !== 'string') {
+    throw new ProjectImportError('createdAt/updatedAt 必须是字符串', path);
+  }
+  return raw as SerializedSupportPlan;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -196,6 +297,8 @@ export function parseAndBuild(raw: unknown): { doc: ProjectDoc; volume: OctreeVo
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : new Date().toISOString(),
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
   };
+  const support = validateSupportPlan(raw.support, size as DomainSize);
+  if (support) doc.support = support;
   return { doc, volume };
 }
 

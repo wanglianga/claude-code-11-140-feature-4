@@ -2,8 +2,8 @@ import type { Coord3, SliceAxis, ToolId } from '../core/types';
 
 /**
  * Pure builders for interactive overlay geometry (hover cell, entry face,
- * add-target, drag box, sphere brush, section plane). All coordinates are the
- * same integer cell/world space as the volume.
+ * add-target, drag box, sphere brush, section plane, fictional-rule supports).
+ * All coordinates are the same integer cell/world space as the volume.
  */
 
 export interface OverlayPart {
@@ -15,6 +15,24 @@ export interface OverlayPart {
   depthTest?: boolean;
 }
 
+/** 虚构构建规则支撑的可视化状态（只画真实方案格，绝不按遮挡推断支撑）。 */
+export interface SupportOverlay {
+  platformZ0: number;
+  size: number;
+  /** 已生成的支撑格。 */
+  supportCells: Coord3[];
+  /** 与模型接触的支撑格（叠加描边）。 */
+  contactCells: Coord3[];
+  /** 不可拆支撑格（红色警示）。 */
+  trappedCells: Coord3[];
+  /** 当前检测到的悬空模型格（黄色描边）。 */
+  hangingCells: Coord3[];
+  /** 作者点击的悬空格逐层承托路径（绿色高亮）。 */
+  pathCells: Coord3[];
+  /** 分层预览当前层（仅高亮该层支撑/模型，-1 表示不限制）。 */
+  previewLayer: number;
+}
+
 export interface OverlayState {
   hitCell?: Coord3 | null;
   hitFace?: Coord3 | null;
@@ -24,6 +42,7 @@ export interface OverlayState {
   box?: { lo: Coord3; hi: Coord3 } | null;
   sphere?: { center: Coord3; radius: number } | null;
   sectionPlane?: { axis: SliceAxis; layer: number; size: number } | null;
+  support?: SupportOverlay | null;
 }
 
 function pushSeg(out: number[], a: Coord3, b: Coord3): void {
@@ -166,11 +185,118 @@ const COLORS: Record<string, [number, number, number, number]> = {
   box: [0.49, 0.83, 0.99, 0.95],
   boxFill: [0.49, 0.83, 0.99, 0.07],
   sphere: [0.99, 0.67, 0.95, 0.95],
+  // 虚构支撑配色：青蓝色半透明实体 + 描边；接触模型加亮；不可拆红色；悬空琥珀。
+  supportFill: [0.36, 0.78, 1.0, 0.32],
+  supportEdge: [0.55, 0.88, 1.0, 0.95],
+  supportContact: [1.0, 0.85, 0.4, 1.0],
+  supportTrapped: [1.0, 0.32, 0.32, 1.0],
+  supportHanging: [1.0, 0.78, 0.25, 0.95],
+  supportPath: [0.4, 1.0, 0.55, 1.0],
+  platform: [0.62, 0.7, 0.85, 0.16],
+  platformEdge: [0.7, 0.78, 0.92, 0.5],
 };
+
+/** 6 面 12 三角形的实心单位立方体（用于半透明支撑实体，而非只画线框）。 */
+export function unitCubeTriangles(c: Coord3, inset = 0.0): Float32Array {
+  const [x0, y0, z0] = [c[0] + inset, c[1] + inset, c[2] + inset];
+  const [x1, y1, z1] = [c[0] + 1 - inset, c[1] + 1 - inset, c[2] + 1 - inset];
+  const v: Coord3[] = [
+    [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+    [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+  ];
+  // 与 geometry.ts 一致的 6 面顶点序（每面两三角形）。
+  const faces: Array<[number, number, number, number]> = [
+    [1, 2, 6, 5], // +X
+    [0, 4, 7, 3], // -X
+    [3, 7, 6, 2], // +Y
+    [0, 1, 5, 4], // -Y
+    [4, 5, 6, 7], // +Z
+    [0, 3, 2, 1], // -Z
+  ];
+  const out: number[] = [];
+  for (const [a, b, cc, d] of faces) {
+    for (const idx of [a, b, cc, a, cc, d]) out.push(v[idx][0], v[idx][1], v[idx][2]);
+  }
+  return new Float32Array(out);
+}
+
+function mergeEdges(cells: Coord3[]): Float32Array {
+  const out: number[] = [];
+  for (const c of cells) {
+    const e = unitCellEdges(c);
+    for (const n of e) out.push(n);
+  }
+  return new Float32Array(out);
+}
+
+function mergeCubes(cells: Coord3[], inset: number): Float32Array {
+  const out: number[] = [];
+  for (const c of cells) {
+    const t = unitCubeTriangles(c, inset);
+    for (const n of t) out.push(n);
+  }
+  return new Float32Array(out);
+}
+
+/** 平台层平面（工作域大小，z0 层底面位置），半透明 + 边框。 */
+function platformParts(z0: number, size: number): OverlayPart[] {
+  const O = size / 2;
+  const p = z0;
+  const quad = triQuad([
+    [-O, -O, p],
+    [O, -O, p],
+    [O, O, p],
+    [-O, O, p],
+  ]);
+  return [
+    { positions: quad, mode: 'triangles', color: COLORS.platform, depthTest: true },
+    { positions: boxEdges([-O, -O, p - 0.002], [O, O, p + 0.002]), mode: 'lines', color: COLORS.platformEdge, depthTest: true },
+  ];
+}
+
+/** 构造虚构支撑的全部叠加部件（实体盒 + 分类描边 + 平台 + 承托路径）。 */
+export function buildSupportParts(s: SupportOverlay): OverlayPart[] {
+  const parts: OverlayPart[] = platformParts(s.platformZ0, s.size);
+
+  // 分层预览：只画当前层（previewLayer<0 表示显示全部层）。
+  const inPreview = (c: Coord3): boolean => s.previewLayer < 0 || c[2] === s.previewLayer;
+  const shown = s.supportCells.filter(inPreview);
+  const contactSet = new Set(s.contactCells.map((c) => c.join(',')));
+  const trappedSet = new Set(s.trappedCells.map((c) => c.join(',')));
+
+  if (shown.length > 0) {
+    // 半透明实体：证明这些是真实存在的方案格，不是被模型遮住就当支撑。
+    parts.push({ positions: mergeCubes(shown, 0.04), mode: 'triangles', color: COLORS.supportFill, depthTest: true });
+    parts.push({ positions: mergeEdges(shown), mode: 'lines', color: COLORS.supportEdge, depthTest: true });
+  }
+
+  const contacts = shown.filter((c) => contactSet.has(c.join(',')) && !trappedSet.has(c.join(',')));
+  if (contacts.length > 0) {
+    parts.push({ positions: mergeEdges(contacts), mode: 'lines', color: COLORS.supportContact, depthTest: true });
+  }
+  const trapped = s.trappedCells.filter(inPreview);
+  if (trapped.length > 0) {
+    parts.push({ positions: mergeCubes(trapped, 0.02), mode: 'triangles', color: [1.0, 0.25, 0.25, 0.4], depthTest: true });
+    parts.push({ positions: mergeEdges(trapped), mode: 'lines', color: COLORS.supportTrapped, depthTest: true });
+  }
+  const hanging = s.hangingCells.filter(inPreview);
+  if (hanging.length > 0) {
+    parts.push({ positions: mergeEdges(hanging), mode: 'lines', color: COLORS.supportHanging, depthTest: true });
+  }
+  const path = s.pathCells.filter(inPreview);
+  if (path.length > 0) {
+    parts.push({ positions: mergeEdges(path), mode: 'lines', color: COLORS.supportPath, depthTest: true });
+  }
+  return parts;
+}
 
 /** Build the full overlay part list from the current interaction state. */
 export function buildOverlayParts(o: OverlayState): OverlayPart[] {
   const parts: OverlayPart[] = [];
+
+  if (o.support) {
+    parts.push(...buildSupportParts(o.support));
+  }
 
   if (o.sectionPlane) {
     parts.push(...sectionPlaneParts(o.sectionPlane.axis, o.sectionPlane.layer, o.sectionPlane.size));

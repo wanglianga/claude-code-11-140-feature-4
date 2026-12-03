@@ -122,6 +122,49 @@ export interface HistoryEntry {
 /** Serialised octree node: `{ l: mat }` uniform leaf or `{ c: [8 nodes] }`. */
 export type SerialNode = { l: number } | { c: SerialNode[] };
 
+/** 虚构构建规则支撑方案的状态（与 React 无关，可持久化）。 */
+export type SupportPlanStatus =
+  | 'idle' // 从未生成
+  | 'generating' // 生成中（异步分片搜索）
+  | 'valid' // 通过承托 + 可拆全部规则
+  | 'failed' // 预算内未找到完整方案（不宣称证明不存在）
+  | 'stale' // 源/平台/预算变化，旧方案待重算
+  | 'confirmed'; // 作者已确认（确认只锁定临时支撑，不改源模型）
+
+/** 持久化用的支撑方案快照（纯数据，可进 ProjectDoc / JSON）。 */
+export interface SerializedSupportPlan {
+  /** 虚构规则标识：明确不是真实打印工艺认证。 */
+  ruleTag: 'fictional-build-rules-v1';
+  platformZ0: number;
+  budget: number;
+  strategy: 'direct' | 'shared';
+  status: SupportPlanStatus;
+  /** 支撑格坐标（仅原空格、工作域内、z >= z0）。 */
+  supportCells: Coord3[];
+  /** 生成时源体积的 FNV 校验和，用于重开后判定是否 stale。 */
+  sourceChecksum: number;
+  /** 初始检测到的悬空模型格。 */
+  hangingCells: Coord3[];
+  /** 与模型六邻接触的支撑格。 */
+  contactCells: Coord3[];
+  /** 不可拆（封在模型内部）的支撑格；合格方案中必须为空。 */
+  trappedCells: Coord3[];
+  /** 失败/未满足原因（status=failed 时）。 */
+  reasonCode: 'ok' | 'budget-exhausted' | 'non-removable' | 'model-below-platform' | 'no-domain-room';
+  reason: string;
+  /** 搜索覆盖证据：证明搜过哪里，而非证明无解。 */
+  coverage: {
+    levelsProcessed: number;
+    candidatePositionsEvaluated: number;
+    demandsResolved: number;
+    demandsTotal: number;
+    iterations: number;
+    partialSupport: Coord3[];
+  };
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ProjectDoc {
   format: 'voxel-tunnel-project';
   formatVersion: 1;
@@ -137,6 +180,8 @@ export interface ProjectDoc {
     encoding: 'octree-v1';
     root: SerialNode;
   };
+  /** 可选的虚构构建规则支撑方案（旧文件无此字段，按无方案处理）。 */
+  support?: SerializedSupportPlan;
   /** FNV-1a-ish checksum over all S^3 material bytes in canonical key order. */
   checksum: number;
   revision: number;

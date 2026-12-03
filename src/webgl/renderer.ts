@@ -106,6 +106,8 @@ export class VoxelRenderer {
   private mesh: MeshBuffers | null = null;
   private indexCount = 0;
   private overlayBuffers: OverlayBuffer[] = [];
+  /** 隐藏源模型实体（仅看支撑时）；网格缓冲保留，切换回来无需重建。 */
+  private modelHidden = false;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -151,6 +153,10 @@ export class VoxelRenderer {
 
   get webgl2(): boolean {
     return this.isGL2;
+  }
+
+  setModelHidden(hidden: boolean): void {
+    this.modelHidden = hidden;
   }
 
   /** Match the drawing buffer to the CSS size × DPR (capped at 2). */
@@ -221,7 +227,7 @@ export class VoxelRenderer {
     const vp = cameraViewProj(cam, aspect);
 
     // --- Solid voxel mesh ---
-    if (this.mesh && this.indexCount > 0) {
+    if (this.mesh && this.indexCount > 0 && !this.modelHidden) {
       gl.useProgram(this.solidProgram);
       this.disableAttribs();
       gl.uniformMatrix4fv(this.solidLoc.uMVP, false, vp);

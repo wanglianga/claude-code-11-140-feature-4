@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { ProjectController } from './core/controller';
-import { createTunnelController } from './core/samples';
+import {
+  createTunnelController,
+  createSupportHangingController,
+  createSealedCavityController,
+} from './core/samples';
 import {
   BENCH_PHASES,
   measurePhase,
@@ -23,10 +27,15 @@ import {
 import { Toolbar } from './ui/Toolbar';
 import { Viewport, type GeometryStatsInfo } from './ui/Viewport';
 import { SectionPanel } from './ui/SectionPanel';
+import { SupportPanel } from './ui/SupportPanel';
 import { HistoryPanel, StatsPanel } from './ui/Panels';
 import { BenchModal, HelpModal, ProjectsModal, ToastStack, type ToastItem } from './ui/Overlays';
+import type { SupportOverlay } from './webgl/overlayGeometry';
+import { collectModelCells, supportPathFor, type SupportStrategy } from './core/support';
+import { keyOfTuple } from './core/coords';
+import type { Coord3 } from './core/types';
 
-type RightTab = 'section' | 'history' | 'stats';
+type RightTab = 'section' | 'support' | 'history' | 'stats';
 type ModalKind = 'projects' | 'bench' | 'help' | null;
 
 const TOOL_KEY_MAP: Record<string, ToolId> = {
@@ -54,6 +63,16 @@ export function App() {
   const [layer, setLayer] = useState(0);
   const [showPlane, setShowPlane] = useState(true);
   const [rightTab, setRightTab] = useState<RightTab>('section');
+
+  // ---- 虚构构建规则支撑状态 ----
+  const [supportZ0, setSupportZ0] = useState(0);
+  const [supportBudget, setSupportBudget] = useState(64);
+  const [supportStrategy, setSupportStrategy] = useState<SupportStrategy>('shared');
+  const [supportPreviewLayer, setSupportPreviewLayer] = useState(0);
+  const [supportLayerOnly, setSupportLayerOnly] = useState(false);
+  const [modelHidden, setModelHidden] = useState(false);
+  const [inspectCell, setInspectCell] = useState<Coord3 | null>(null);
+  const [inspectMode, setInspectMode] = useState(false);
 
   const [modal, setModal] = useState<ModalKind>(null);
   const [projects, setProjects] = useState<ProjectMeta[]>([]);
@@ -185,11 +204,74 @@ export function App() {
   useEffect(() => {
     const S = controller.doc.domain.size;
     setLayer((l) => Math.max(-S / 2, Math.min(S / 2 - 1, l)));
+    // 载入工程后用方案自带参数初始化支撑面板，并清掉检查态。
+    setSupportZ0(controller.support.platformZ0);
+    setSupportBudget(controller.support.budget);
+    setSupportPreviewLayer((l) => Math.max(-S / 2, Math.min(S / 2 - 1, l)));
+    setInspectCell(null);
+    setInspectMode(false);
+    setModelHidden(false);
+    setSupportLayerOnly(false);
+    // 重开/载入带方案的工程后立即复验，定位当前体积下的未满足格（空方案跳过，避免整域洪水填充）。
+    if (controller.support.status !== 'idle' && controller.support.supportCells.length > 0) {
+      controller.revalidateSupport();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [controller]);
 
   const sectionPlane = useMemo(
     () => (showPlane ? { axis, layer, size: controller.doc.domain.size } : null),
     [showPlane, axis, layer, controller],
+  );
+
+  // 平台/预算参数变化：平台改或预算收紧会让旧方案转待重算。
+  const changeSupportZ0 = useCallback(
+    (z: number) => {
+      setSupportZ0(z);
+      controller.noteSupportParams(z, supportBudget);
+    },
+    [controller, supportBudget],
+  );
+  const changeSupportBudget = useCallback(
+    (b: number) => {
+      setSupportBudget(b);
+      controller.noteSupportParams(supportZ0, b);
+    },
+    [controller, supportZ0],
+  );
+
+  // 组装 3D 支撑叠加（只画真实方案格；路径在检查时叠加）。
+  const supportOverlay = useMemo<SupportOverlay | null>(() => {
+    const session = controller.support;
+    if (session.status === 'idle') return null;
+    const S = controller.doc.domain.size;
+    let pathCells: Coord3[] = [];
+    if (inspectCell) {
+      const modelKeys = new Set<number>();
+      for (const c of collectModelCells(controller.vol)) modelKeys.add(keyOfTuple(S, c));
+      const supportKeys = new Set<number>();
+      for (const c of session.supportCells) supportKeys.add(keyOfTuple(S, c));
+      pathCells = supportPathFor(S, modelKeys, supportKeys, inspectCell, session.platformZ0).path;
+    }
+    return {
+      platformZ0: session.platformZ0,
+      size: S,
+      supportCells: session.supportCells,
+      contactCells: session.contactCells,
+      trappedCells: session.trappedCells,
+      hangingCells: session.hangingCells,
+      pathCells,
+      // 仅在作者开启“仅当前层”时按预览层过滤，否则 3D 显示完整支撑结构。
+      previewLayer: rightTab === 'support' && supportLayerOnly ? supportPreviewLayer : -1,
+    };
+  }, [controller, controller.support, controller.uiTick, inspectCell, rightTab, supportPreviewLayer, supportLayerOnly]);
+
+  const handleInspectCell = useCallback(
+    (c: Coord3 | null) => {
+      setInspectCell(c);
+      if (c) setInspectMode(true);
+    },
+    [],
   );
 
   // ---- project actions ----
@@ -214,6 +296,34 @@ export function App() {
     setModal(null);
     void idbPutProject(c.toDoc()).then(() => setLastOpenId(c.doc.id)).catch(() => undefined);
     pushToast('已载入隧道示范：128 实心盒 + 贯通隧道 + 补回格', 'success');
+  }, [pushToast, scheduleSave]);
+
+  const loadSupportHanging = useCallback(() => {
+    const c = createSupportHangingController();
+    c.onDirty = () => scheduleSave(c);
+    setController(c);
+    setLayer(0);
+    setSupportZ0(0);
+    setSupportBudget(6);
+    setSupportPreviewLayer(0);
+    setRightTab('support');
+    setModal(null);
+    void idbPutProject(c.toDoc()).then(() => setLastOpenId(c.doc.id)).catch(() => undefined);
+    pushToast('已载入双悬格教学：模型仅 (0,0,3)、(2,0,3)，预算 6；可对比直柱 6 格与共用 3 格', 'success');
+  }, [pushToast, scheduleSave]);
+
+  const loadSealedCavity = useCallback(() => {
+    const c = createSealedCavityController();
+    c.onDirty = () => scheduleSave(c);
+    setController(c);
+    setLayer(0);
+    setSupportZ0(0);
+    setSupportBudget(16);
+    setSupportPreviewLayer(0);
+    setRightTab('support');
+    setModal(null);
+    void idbPutProject(c.toDoc()).then(() => setLastOpenId(c.doc.id)).catch(() => undefined);
+    pushToast('已载入封闭空腔教学：内部悬格的支撑柱到不了工作域边界，应判不可拆', 'success');
   }, [pushToast, scheduleSave]);
 
   const refreshProjects = useCallback(async () => {
@@ -369,6 +479,8 @@ export function App() {
             label="示例 / 基准"
             items={[
               { label: '隧道示范（128 贯通孔 + 补格）', onClick: loadTunnel },
+              { label: '支撑教学 · 双悬格（直柱/共用对比）', onClick: loadSupportHanging },
+              { label: '支撑教学 · 封闭空腔（不可拆阻断）', onClick: loadSealedCavity },
               { label: '128 性能基准（准备/更新代价）', onClick: () => void runBenchmark() },
             ]}
           />
@@ -418,6 +530,10 @@ export function App() {
             tool={tool}
             sphereRadius={radius}
             sectionPlane={sectionPlane}
+            supportOverlay={supportOverlay}
+            modelHidden={modelHidden}
+            inspectMode={inspectMode && rightTab === 'support'}
+            onInspectCell={handleInspectCell}
             onGeometryStats={setGeo}
             onToast={pushToast}
           />
@@ -426,6 +542,9 @@ export function App() {
           <div className="right-tabs">
             <button className={rightTab === 'section' ? 'rtab active' : 'rtab'} onClick={() => setRightTab('section')}>
               逐层截面
+            </button>
+            <button className={rightTab === 'support' ? 'rtab active' : 'rtab'} onClick={() => setRightTab('support')}>
+              支撑构建
             </button>
             <button className={rightTab === 'history' ? 'rtab active' : 'rtab'} onClick={() => setRightTab('history')}>
               历史 {controller.history.depth > 0 ? `(${controller.history.depth})` : ''}
@@ -444,6 +563,28 @@ export function App() {
                 onLayerChange={setLayer}
                 showPlane={showPlane}
                 onShowPlaneChange={setShowPlane}
+              />
+            )}
+            {rightTab === 'support' && (
+              <SupportPanel
+                controller={controller}
+                z0={supportZ0}
+                budget={supportBudget}
+                strategy={supportStrategy}
+                previewLayer={supportPreviewLayer}
+                layerOnly={supportLayerOnly}
+                modelHidden={modelHidden}
+                inspectCell={inspectCell}
+                inspectMode={inspectMode}
+                onZ0Change={changeSupportZ0}
+                onBudgetChange={changeSupportBudget}
+                onStrategyChange={setSupportStrategy}
+                onPreviewLayerChange={setSupportPreviewLayer}
+                onLayerOnlyChange={setSupportLayerOnly}
+                onToggleModelHidden={setModelHidden}
+                onInspectModeChange={setInspectMode}
+                onInspectCell={handleInspectCell}
+                onToast={pushToast}
               />
             )}
             {rightTab === 'history' && <HistoryPanel controller={controller} />}

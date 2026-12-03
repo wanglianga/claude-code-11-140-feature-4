@@ -16,7 +16,7 @@ import {
 } from '../core/ops';
 import { boxBoundsFromCells, cellCenter, keyOf } from '../core/coords';
 import { VoxelRenderer } from '../webgl/renderer';
-import type { OverlayState } from '../webgl/overlayGeometry';
+import type { OverlayState, SupportOverlay } from '../webgl/overlayGeometry';
 import type { Coord3, PickResult, SliceAxis, ToolId } from '../core/types';
 
 export interface GeometryStatsInfo {
@@ -31,6 +31,10 @@ interface ViewportProps {
   tool: ToolId;
   sphereRadius: number;
   sectionPlane: { axis: SliceAxis; layer: number; size: number } | null;
+  supportOverlay: SupportOverlay | null;
+  modelHidden: boolean;
+  inspectMode: boolean;
+  onInspectCell?: (cell: Coord3) => void;
   onGeometryStats?: (g: GeometryStatsInfo) => void;
   onToast: (message: string, kind?: 'info' | 'error' | 'success') => void;
 }
@@ -93,7 +97,18 @@ function clampCellToDomain(size: number, c: Coord3): Coord3 {
 }
 
 export function Viewport(props: ViewportProps) {
-  const { controller, tool, sphereRadius, sectionPlane, onGeometryStats, onToast } = props;
+  const {
+    controller,
+    tool,
+    sphereRadius,
+    sectionPlane,
+    supportOverlay,
+    modelHidden,
+    inspectMode,
+    onInspectCell,
+    onGeometryStats,
+    onToast,
+  } = props;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<VoxelRenderer | null>(null);
   const camRef = useRef<OrbitCamera>(createDefaultCamera(controller.doc.domain.size));
@@ -167,11 +182,16 @@ export function Viewport(props: ViewportProps) {
     camRef.current = createDefaultCamera(controller.doc.domain.size);
   }, [controller]);
 
-  // ---- overlay state (hover / preview / section plane) ----
+  // ---- overlay state (hover / preview / section plane / supports) ----
   useEffect(() => {
     applyOverlay();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tool, sphereRadius, sectionPlane, controller]);
+  }, [tool, sphereRadius, sectionPlane, supportOverlay, controller]);
+
+  // 隐藏源模型时只关实体通道，支撑叠加照常绘制（网格缓冲保留）。
+  useEffect(() => {
+    rendererRef.current?.setModelHidden(modelHidden);
+  }, [modelHidden]);
 
   function composeOverlay(): OverlayState {
     const pick = hoverPickRef.current;
@@ -181,6 +201,7 @@ export function Viewport(props: ViewportProps) {
       sectionPlane: sectionPlane
         ? { axis: sectionPlane.axis, layer: sectionPlane.layer, size: sectionPlane.size }
         : null,
+      support: supportOverlay,
       hitCell: pick?.cell ?? null,
       hitFace: pick?.faceNormal ?? null,
       addTarget: pick?.addTarget ?? null,
@@ -251,6 +272,13 @@ export function Viewport(props: ViewportProps) {
     const pick = raycastVolume(controller.vol, ray);
     hoverPickRef.current = pick;
     updateHud(pick);
+
+    // 支撑检查模式：点击模型格只追踪承托路径，绝不编辑体积。
+    if (inspectMode) {
+      if (pick.cell) onInspectCell?.([pick.cell[0], pick.cell[1], pick.cell[2]]);
+      dragRef.current = { kind: 'orbit', pointerId: e.pointerId, lastX: e.clientX, lastY: e.clientY };
+      return;
+    }
 
     if (pick.originInside) {
       onToast(
